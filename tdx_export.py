@@ -140,12 +140,33 @@ def get_ticket(session: requests.Session, config: dict, ticket_id: int):
 
 
 # ---------------- Outlook ----------------
-def find_folder(parent, folder_name: str):
-    """Recursively search for a folder by name (case-insensitive)."""
-    for folder in parent.Folders:
-        if folder.Name.lower() == folder_name.lower():
-            return folder
-        found = find_folder(folder, folder_name)
+def find_folder(namespace, folder_name: str):
+    """Find a folder by name, searching the primary mailbox before archives."""
+    target = folder_name.lower()
+
+    def _walk(parent):
+        for f in parent.Folders:
+            if f.Name.lower() == target:
+                return f
+            found = _walk(f)
+            if found:
+                return found
+        return None
+
+    # 1. Primary mailbox first (the store that holds your default Inbox)
+    try:
+        primary_root = namespace.GetDefaultFolder(6).Parent   # 6 = Inbox; parent = mailbox root
+        if primary_root.Name.lower() == target:
+            return primary_root
+        found = _walk(primary_root)
+        if found:
+            return found
+    except Exception as e:
+        print(f"  [Outlook] Primary mailbox search failed: {e}", file=sys.stderr)
+
+    # 2. Fall back to every store (archives, PSTs, shared mailboxes)
+    for root in namespace.Folders:
+        found = _walk(root)
         if found:
             return found
     return None
@@ -182,34 +203,53 @@ def get_recent_emails(folder_name: str, days: int) -> list:
 
     folder = find_folder(namespace, folder_name)
     if not folder:
-        sys.exit(f"Could not find Outlook folder '{folder_name}'. Check the spelling.")
+        sys.exit(f"Could not find Outlook folder '{folder_name}'.")
+
+    print(f"  [Outlook] MATCHED FOLDER PATH: {folder.FolderPath}")
 
     # Let Outlook filter by date (avoids timezone issues comparing COM dates in Python)
     cutoff = datetime.datetime.now() - datetime.timedelta(days=days)
-    date_filter = f"[ReceivedTime] >= '{cutoff.strftime('%m/%d/%Y %I:%M %p')}'"
 
     items = folder.Items
     items.Sort("[ReceivedTime]", True)          # newest first
-    recent = items.Restrict(date_filter)
+    print(f"  [Outlook] Folder '{folder.Name}' has {items.Count} total items. Cutoff: {cutoff:%Y-%m-%d %H:%M}")
 
     records = []
-    item = recent.GetFirst()
+    idx = 0
+    item = items.GetFirst()
+    newest_logged = False
     while item is not None:
         try:
+            received = item.ReceivedTime.replace(tzinfo=None)   # COM datetime -> plain datetime
+
+            if not newest_logged:
+                print(f"  [Outlook] Newest item in folder: {received:%Y-%m-%d %H:%M}")
+                newest_logged = True
+
+            if received < cutoff:
+                print(f"  [Outlook] Reached {received:%Y-%m-%d %H:%M}, older than cutoff. Stopping.")
+                break
+
+            idx += 1
             if item.Class == OL_MAIL_ITEM:
+                subj = (item.Subject or "").strip()
                 ticket_id = extract_ticket_id(item.Subject, item.Body)
                 if ticket_id:
+                    print(f"    [{idx}] [Read] {received:%Y-%m-%d %H:%M} | Ticket #{ticket_id} | {subj[:60]}")
                     records.append({
                         "ticket_id": ticket_id,
-                        # ReceivedTime is local wall-clock time
-                        "email_date": item.ReceivedTime.strftime("%Y-%m-%d %H:%M"),
+                        "email_date": received.strftime("%Y-%m-%d %H:%M"),
                         "subject": item.Subject,
                     })
+                else:
+                    print(f"    [{idx}] [No Ticket #] {received:%Y-%m-%d %H:%M} | {subj[:60]}")
+            else:
+                print(f"    [{idx}] [Skip Non-Email] Class {item.Class}")
         except Exception as e:
-            print(f"  [Skip] Unreadable email: {e}", file=sys.stderr)
-        item = recent.GetNext()
+            print(f"    [Skip] Unreadable item: {e}", file=sys.stderr)
+        item = items.GetNext()
 
-    # Ensure newest-first order regardless of how Restrict returned items
+    print(f"  [Outlook] {idx} item(s) in window; {len(records)} with a ticket number.")
     records.sort(key=lambda r: r["email_date"], reverse=True)
     return records
 
